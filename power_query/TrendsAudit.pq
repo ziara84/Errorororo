@@ -7,9 +7,16 @@
 let
     fnPrepareTrends = (optional sourceTable as table, optional requiredColumns as list) as table =>
         let
-            RawSource = if (sourceTable <> null) then sourceTable else Excel.CurrentWorkbook(){[Name = "rawTrends"]}[Content],
-            CleanHeaders = Table.TransformColumnNames(RawSource, each Text.Proper(Text.Clean(Text.Trim(_)))),
-            PromoteHeaders = Table.PromoteHeaders(CleanHeaders, [PromoteAllScalars = true]),
+            // Load the source table from the optional argument or fallback workbook query.
+            SourceTable = if (sourceTable <> null) then sourceTable else Excel.CurrentWorkbook(){[Name = "rawTrends"]}[Content],
+
+            // Normalise header casing/spacing once so downstream column references are consistent.
+            NormalisedHeaders = Table.TransformColumnNames(SourceTable, each Text.Proper(Text.Clean(Text.Trim(_)))),
+
+            // Promote the first row to headers before applying types.
+            PromotedHeaders = Table.PromoteHeaders(NormalisedHeaders, [PromoteAllScalars = true]),
+
+            // Define the default column type expectations.
             DefaultTypeMap = #table(type table [ColumnName = text, ColumnType = type], {
                 {"Date", type date},
                 {"Searchterm", type text},
@@ -17,72 +24,115 @@ let
                 {"Category", Int64.Type},
                 {"Value", type number}
             }),
-            RequiredMap = if (requiredColumns <> null)
-                then Table.SelectRows(DefaultTypeMap, each List.Contains(List.Transform(requiredColumns, Text.Proper), [ColumnName]))
+
+            // When required columns are supplied, align their casing once and filter the default map.
+            SanitisedRequiredColumns = if (requiredColumns <> null)
+                then List.Transform(requiredColumns, each Text.Proper(Text.Clean(Text.Trim(_))))
+                else null,
+            RequiredTypeMap = if (SanitisedRequiredColumns <> null)
+                then Table.SelectRows(DefaultTypeMap, each List.Contains(SanitisedRequiredColumns, [ColumnName]))
                 else DefaultTypeMap,
-            AppliedTypes = Table.TransformColumnTypes(PromoteHeaders, Table.ToRows(RequiredMap)),
-            RemoveEmptyRows = Table.SelectRows(AppliedTypes, each List.NonNullCount(Record.FieldValues(_)) > 0),
-            RemoveNullSearchTerm = Table.SelectRows(RemoveEmptyRows, each Record.Field(_, "Searchterm") <> null and Text.Length(Text.Trim(Record.Field(_, "Searchterm"))) > 0),
-            Result = Table.Buffer(RemoveNullSearchTerm)
+
+            // Enforce column data types before removing unusable records.
+            TypedColumns = Table.TransformColumnTypes(PromotedHeaders, Table.ToRows(RequiredTypeMap)),
+
+            // Filter out rows that are entirely empty to avoid misleading aggregations.
+            NonEmptyRows = Table.SelectRows(TypedColumns, each List.NonNullCount(Record.FieldValues(_)) > 0),
+
+            // Ensure the Searchterm column has a usable value.
+            ValidSearchterms = Table.SelectRows(NonEmptyRows, each Record.Field(_, "Searchterm") <> null and Text.Length(Text.Trim(Record.Field(_, "Searchterm"))) > 0),
+
+            // Buffer once to keep the cleaned data cached for repeated downstream consumption.
+            PreparedResult = Table.Buffer(ValidSearchterms)
         in
-            Result,
+            PreparedResult,
 
 // fnAddDateParts adds the Year, Month and Week columns only once using cached lists.
     fnAddDateParts = (inputTable as table) as table =>
         let
-            Buffered = Table.Buffer(inputTable),
-            WithYear = Table.AddColumn(Buffered, "Year", each Date.Year([Date]), Int64.Type),
+            // Buffer the fact rows to prevent repeated scans when adding multiple date-derived columns.
+            BufferedFacts = Table.Buffer(inputTable),
+
+            // Add a numeric year value for grouping.
+            WithYear = Table.AddColumn(BufferedFacts, "Year", each Date.Year([Date]), Int64.Type),
+
+            // Add numeric and textual month representations.
             WithMonthNumber = Table.AddColumn(WithYear, "MonthNumber", each Date.Month([Date]), Int64.Type),
             WithMonthName = Table.AddColumn(WithMonthNumber, "Month", each Date.MonthName([Date]), type text),
-            WithWeek = Table.AddColumn(WithMonthName, "Week", each Date.StartOfWeek([Date], Day.Monday), type date)
+
+            // Align weekly aggregation to Monday.
+            WithWeekStart = Table.AddColumn(WithMonthName, "Week", each Date.StartOfWeek([Date], Day.Monday), type date)
         in
-            WithWeek,
+            WithWeekStart,
 
 // fnAggregateTrends groups the data and computes summary statistics in a single pass.
     fnAggregateTrends = (inputTable as table, optional groupColumns as list) as table =>
         let
-            NonNullInput = Table.SelectRows(inputTable, each [Value] <> null),
-            GroupCols = if groupColumns <> null and List.Count(groupColumns) > 0
+            // Remove records without a numeric value before grouping.
+            NonNullValues = Table.SelectRows(inputTable, each [Value] <> null),
+
+            // Default to core grouping columns when none are supplied.
+            GroupingColumns = if groupColumns <> null and List.Count(groupColumns) > 0
                 then groupColumns
                 else {"Searchterm", "Region", "Week"},
-            Aggregated = Table.Group(NonNullInput, GroupCols, {
+
+            // Aggregate in a single Table.Group call for efficiency.
+            AggregatedStats = Table.Group(NonNullValues, GroupingColumns, {
                 {"AverageValue", each List.Average([Value]), type number},
                 {"PeakValue", each List.Max([Value]), type number},
                 {"Observations", each List.Count([Value]), Int64.Type}
             }),
-            WithTrendScore = Table.AddColumn(Aggregated, "TrendScore", each if [PeakValue] <> 0 then Number.Round([AverageValue] / [PeakValue], 4) else null, type number)
+
+            // Calculate a relative trend score once the aggregates are available.
+            WithTrendScore = Table.AddColumn(AggregatedStats, "TrendScore", each if [PeakValue] <> 0 then Number.Round([AverageValue] / [PeakValue], 4) else null, type number)
         in
             WithTrendScore,
 
 // fnAttachDimensions merges buffered dimension tables without recomputing lookups.
     fnAttachDimensions = (factTable as table, optional regionsDim as table, optional categoriesDim as table) as table =>
         let
-            FactBuffered = Table.Buffer(factTable),
-            RegionsBuffered = if regionsDim <> null then Table.Buffer(regionsDim) else null,
-            CategoriesBuffered = if categoriesDim <> null then Table.Buffer(categoriesDim) else null,
-            AddRegion = if RegionsBuffered <> null
-                then Table.NestedJoin(FactBuffered, {"Region"}, RegionsBuffered, {"RegionCode"}, "RegionDimension", JoinKind.LeftOuter)
-                else FactBuffered,
-            ExpandRegion = if RegionsBuffered <> null
-                then Table.ExpandTableColumn(AddRegion, "RegionDimension", {"RegionName", "RegionGroup"}, {"RegionName", "RegionGroup"})
-                else AddRegion,
-            AddCategory = if CategoriesBuffered <> null
-                then Table.NestedJoin(ExpandRegion, {"Category"}, CategoriesBuffered, {"CategoryId"}, "CategoryDimension", JoinKind.LeftOuter)
-                else ExpandRegion,
-            ExpandCategory = if CategoriesBuffered <> null
-                then Table.ExpandTableColumn(AddCategory, "CategoryDimension", {"CategoryName", "CategoryGroup"}, {"CategoryName", "CategoryGroup"})
-                else AddCategory
+            // Buffer inputs that are reused during joins to reduce repeated scans.
+            BufferedFacts = Table.Buffer(factTable),
+            BufferedRegions = if regionsDim <> null then Table.Buffer(regionsDim) else null,
+            BufferedCategories = if categoriesDim <> null then Table.Buffer(categoriesDim) else null,
+
+            // Join the regional metadata when provided.
+            RegionJoined = if BufferedRegions <> null
+                then Table.NestedJoin(BufferedFacts, {"Region"}, BufferedRegions, {"RegionCode"}, "RegionDimension", JoinKind.LeftOuter)
+                else BufferedFacts,
+            RegionExpanded = if BufferedRegions <> null
+                then Table.ExpandTableColumn(RegionJoined, "RegionDimension", {"RegionName", "RegionGroup"}, {"RegionName", "RegionGroup"})
+                else RegionJoined,
+
+            // Join the category metadata when provided.
+            CategoryJoined = if BufferedCategories <> null
+                then Table.NestedJoin(RegionExpanded, {"Category"}, BufferedCategories, {"CategoryId"}, "CategoryDimension", JoinKind.LeftOuter)
+                else RegionExpanded,
+            CategoryExpanded = if BufferedCategories <> null
+                then Table.ExpandTableColumn(CategoryJoined, "CategoryDimension", {"CategoryName", "CategoryGroup"}, {"CategoryName", "CategoryGroup"})
+                else CategoryJoined
         in
-            ExpandCategory,
+            CategoryExpanded,
 
 // TrendsAudit query orchestrates all functions.
     TrendsAudit = let
-        Prepared = fnPrepareTrends(null, {"Date", "Searchterm", "Region", "Category", "Value"}),
-        WithDates = fnAddDateParts(Prepared),
-        Aggregated = fnAggregateTrends(WithDates, {"Searchterm", "Region", "Week"}),
-        Final = fnAttachDimensions(Aggregated, try Excel.CurrentWorkbook(){[Name = "dimRegions"]}[Content] otherwise null, try Excel.CurrentWorkbook(){[Name = "dimCategories"]}[Content] otherwise null)
+        // Prepare and cache the base trend dataset with only the required columns.
+        PreparedFacts = fnPrepareTrends(null, {"Date", "Searchterm", "Region", "Category", "Value"}),
+
+        // Append reusable date attributes used for aggregations and reporting.
+        TrendsWithDates = fnAddDateParts(PreparedFacts),
+
+        // Aggregate the data by default grain.
+        AggregatedFacts = fnAggregateTrends(TrendsWithDates, {"Searchterm", "Region", "Week"}),
+
+        // Attach optional dimensions if they exist in the workbook.
+        FinalOutput = fnAttachDimensions(
+            AggregatedFacts,
+            try Excel.CurrentWorkbook(){[Name = "dimRegions"]}[Content] otherwise null,
+            try Excel.CurrentWorkbook(){[Name = "dimCategories"]}[Content] otherwise null
+        )
     in
-        Final
+        FinalOutput
 in
     [
         fnPrepareTrends = fnPrepareTrends,
